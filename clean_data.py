@@ -88,6 +88,17 @@ def join_clean_data(
         validate="one_to_one",
     )
     result[rushing_columns] = result[rushing_columns].fillna(0)
+    result["FtsyPtsPerGame"] = (
+        (
+            result["PassYds"] * 0.04
+            + result["TD"] * 4
+            - result["Int"] * 2
+            + result["RushYds"] * 0.1
+            + result["RushTD"] * 6
+            - result["Fmb"] * 2
+        )
+        / result["G"]
+    ).round(2)
     return result.drop(columns=JOIN_KEY).reset_index(drop=True)
 
 
