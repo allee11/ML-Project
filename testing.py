@@ -3,6 +3,7 @@ import pandas as pd
 from sklearn.impute import SimpleImputer
 from sklearn.linear_model import Ridge
 from sklearn.metrics import mean_absolute_error
+from sklearn.model_selection import GridSearchCV, PredefinedSplit
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 
@@ -54,32 +55,27 @@ def feature_columns(pairs: pd.DataFrame) -> list[str]:
     ]
 
 
-def make_model(alpha: float):
-    """Impute and scale inside the pipeline so both are fit on training rows only."""
-    return make_pipeline(
+def make_model(validation_fold: np.ndarray) -> GridSearchCV:
+    """Search alpha by validation MAE, refitting the whole pipeline per alpha.
+
+    Imputer and scaler live inside the searched pipeline, so while tuning they
+    are fit only on the training rows, never on the validation rows.
+    """
+    pipeline = make_pipeline(
         SimpleImputer(strategy="median"),
         StandardScaler(),
-        Ridge(alpha=alpha),
+        Ridge(),
+    )
+    return GridSearchCV(
+        pipeline,
+        param_grid={"ridge__alpha": ALPHAS},
+        scoring="neg_mean_absolute_error",
+        cv=PredefinedSplit(validation_fold),
     )
 
 
-def tune_alpha(
-    train: pd.DataFrame,
-    validation: pd.DataFrame,
-    features: list[str],
-) -> tuple[float, float]:
-    """Pick the alpha with the lowest validation MAE."""
-    scores = []
-    for alpha in ALPHAS:
-        model = make_model(alpha).fit(train[features], train[NEXT_TARGET])
-        predictions = model.predict(validation[features])
-        scores.append((mean_absolute_error(validation[NEXT_TARGET], predictions), alpha))
-    best_mae, best_alpha = min(scores)
-    return best_alpha, best_mae
-
-
 def run_ridge_baseline() -> None:
-    """Tune on 2024, retrain on 2021-2024 targets, and report 2025 test MAE once."""
+    """Tune alpha on 2024 with GridSearchCV, refit on 2021-2024 targets, and score 2025 once."""
     seasons = load_seasons()
     train = pd.concat(
         [build_season_pairs(seasons, year) for year in TRAIN_TARGET_YEARS],
@@ -93,11 +89,15 @@ def run_ridge_baseline() -> None:
         f"test: {len(test)}; features: {len(features)}"
     )
 
-    best_alpha, validation_mae = tune_alpha(train, validation, features)
-    print(f"Best alpha: {best_alpha:.4g} (validation MAE {validation_mae:.3f})")
-
+    # -1 rows are only ever trained on; 0 rows form the single validation fold.
+    # GridSearchCV then refits the chosen alpha on train + validation combined.
     full_train = pd.concat([train, validation], ignore_index=True)
-    model = make_model(best_alpha).fit(full_train[features], full_train[NEXT_TARGET])
+    validation_fold = np.r_[np.full(len(train), -1), np.zeros(len(validation))]
+    model = make_model(validation_fold).fit(
+        full_train[features], full_train[NEXT_TARGET]
+    )
+    best_alpha = model.best_params_["ridge__alpha"]
+    print(f"Best alpha: {best_alpha:.4g} (validation MAE {-model.best_score_:.3f})")
     test_predictions = model.predict(test[features])
     ridge_mae = mean_absolute_error(test[NEXT_TARGET], test_predictions)
 
@@ -124,7 +124,7 @@ def run_ridge_baseline() -> None:
     )
     print(player_results.round(2).to_string(index=False))
 
-    coefficients = pd.Series(model[-1].coef_, index=features)
+    coefficients = pd.Series(model.best_estimator_[-1].coef_, index=features)
     coefficients = coefficients.reindex(
         coefficients.abs().sort_values(ascending=False).index
     )
