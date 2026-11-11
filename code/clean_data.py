@@ -56,7 +56,7 @@ def clean_rushing_data(rushing_data: pd.DataFrame) -> pd.DataFrame:
         rushing_data[JOIN_KEY].map(player_counts).eq(1)
         | rushing_data["_entry_number"].eq(1)
     ].drop(columns="_entry_number")
-    rushing_data = rushing_data.drop(columns=["Rk", "GS", "Awards"])
+    rushing_data = rushing_data.drop(columns=["Rk", "Awards"])
     rushing_data = rushing_data.loc[rushing_data["Att"].gt(0)]
     rushing_data = rushing_data.fillna(0)
     rushing_data = rushing_data.loc[rushing_data["Pos"].isin(RUSHING_POSITIONS)]

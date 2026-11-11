@@ -1,12 +1,19 @@
+import sys
 from pathlib import Path
+
+# Make the project root importable so `code` and `script` resolve when run directly.
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
 import re
 
 import pandas as pd
 
-from clean_data import clean_passing_data, clean_rushing_data, join_clean_data
+from code.clean_data import clean_passing_data, clean_rushing_data, join_clean_data
 
 
-ROOT = Path(__file__).resolve().parent
+ROOT = PROJECT_ROOT
 PASSING_DIR = ROOT / "data" / "passing"
 RUSHING_DIR = ROOT / "data" / "rushing"
 PASSING_CLEAN_DIR = ROOT / "data" / "cleaned" / "passing"
