@@ -1,7 +1,7 @@
 import sys
 from pathlib import Path
 
-# Make the project root importable so `code` and `script` resolve when run directly.
+# Make the project root importable so the `code` package resolves when run directly.
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
@@ -9,14 +9,16 @@ if str(PROJECT_ROOT) not in sys.path:
 import numpy as np
 import pandas as pd
 from catboost import CatBoostRegressor
+from sklearn.ensemble import RandomForestRegressor
 from sklearn.impute import SimpleImputer
 from sklearn.linear_model import Ridge
 from sklearn.metrics import mean_squared_error, r2_score
 from sklearn.model_selection import GridSearchCV, ParameterGrid, PredefinedSplit
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
+from xgboost import XGBRegressor
 
-from script.clean import OUTPUT_DIR
+from code.clean import OUTPUT_DIR
 
 
 # --- Settings ---------------------------------------------------------------
@@ -26,31 +28,39 @@ from script.clean import OUTPUT_DIR
 TARGET = "FtsyPtsPerGame"
 NEXT_TARGET = f"Next{TARGET}"
 # Text identifiers, never used as model inputs.
-ID_COLUMNS = ["Player", "Team", "Pos"]
-# RushSucc% is all zeros in the 2020-2024 source files; Ties is almost always 0.
-EXCLUDED_FEATURES = ["RushSucc%", "Ties"]
+ID_COLUMNS = ["Player", "Team"]
+# Any features that are not useful for modeling
+EXCLUDED_FEATURES = []
 # Drop QBs with fewer games started than this in either season; per-game stats
 # for backups with a few starts or relief appearances are mostly noise.
-MIN_GAMES_STARTED = 6
+MIN_GAMES_STARTED = 5
 # Feature season -> target season pairs are keyed by the target season,
-# e.g. 2021 means "2020 stats predicting 2021 points per game".
+# e.g. 2017 means "2016 stats predicting 2017 points per game".
 # Walk-forward evaluation: each test season is predicted by models that only
 # saw earlier seasons. For test year T, validation is T-1 (used to pick
 # hyperparameters) and training is every pair from FIRST_TARGET_YEAR to T-2.
-#   2023 test: train 2021,           validate 2022  (stats from 2020-2021)
-#   2024 test: train 2021-2022,      validate 2023  (stats from 2020-2022)
-#   2025 test: train 2021-2023,      validate 2024  (stats from 2020-2023)
-FIRST_TARGET_YEAR = 2021  # 2020 stats -> 2021 points, the earliest pair
-TEST_TARGET_YEARS = [2023, 2024, 2025]
+#   2021 test: train 2017-2019, validate 2020  (stats from 2016-2019)
+#   2022 test: train 2017-2020, validate 2021  (stats from 2016-2020)
+#   2023 test: train 2017-2021, validate 2022  (stats from 2016-2021)
+#   2024 test: train 2017-2022, validate 2023  (stats from 2016-2022)
+#   2025 test: train 2017-2023, validate 2024  (stats from 2016-2023)
+FIRST_TARGET_YEAR = 2017  # 2016 stats -> 2017 points, the earliest pair
+TEST_TARGET_YEARS = list(range(2021, 2026))
 # How many of each season's largest misses to print.
 TOP_MISSES = 8
+# Where the RMSE-by-season table is saved for plotting: one row per model, one
+# column per test season, then the Mean across seasons.
+RMSE_BY_SEASON_PATH = PROJECT_ROOT / "results" / "rmse_by_season.csv"
+# Where each season's TOP_MISSES largest misses are saved: one row per QB,
+# with each approach's absolute error (points per game).
+TOP_MISSES_PATH = PROJECT_ROOT / "results" / "top_misses_abs_error.csv"
 # Candidate Ridge penalty strengths: 50 values evenly spaced on a log scale
 # from 0.001 (almost no shrinkage) to 10,000 (almost all shrinkage).
 ALPHAS = np.logspace(-3, 4, 50)
 # Text columns CatBoost uses as categorical features. Team is the prior-season
-# team, so nothing from the target season leaks in. Pos is always "QB".
+# team, so nothing from the target season leaks in.
 CATEGORICAL_FEATURES = ["Player", "Team"]
-# Small CatBoost grid; with 80-165 rows per fold, shallow trees and strong L2
+# Small CatBoost grid; with a few hundred rows per fold, shallow trees and strong L2
 # help avoid overfitting. 3 * 2 * 3 * 2 = 36 combinations, each scored on the
 # fold's validation season.
 CATBOOST_GRID = {
@@ -59,9 +69,27 @@ CATBOOST_GRID = {
     "l2_leaf_reg": [1, 3, 10],
     "iterations": [300, 800],
 }
+# XGBoost grid mirroring CatBoost's: depth, learning rate, L2 penalty and
+# number of trees. 3 * 2 * 3 * 2 = 36 combinations.
+XGBOOST_GRID = {
+    "max_depth": [2, 4, 6],
+    "learning_rate": [0.03, 0.1],
+    "reg_lambda": [1, 3, 10],
+    "n_estimators": [300, 800],
+}
+# Random Forest grid: tree depth (None = grow until leaves are pure or hit
+# min_samples_leaf), the fewest QBs allowed in a leaf, and the share of
+# features each split may consider. 3 * 3 * 3 = 27 combinations. The number
+# of trees is fixed: more trees only steadies the average, it never overfits.
+RANDOM_FOREST_GRID = {
+    "max_depth": [3, 6, None],
+    "min_samples_leaf": [1, 5, 10],
+    "max_features": [0.33, 0.66, 1.0],
+}
+RANDOM_FOREST_TREES = 500
 RANDOM_SEED = 42
-# Column names for the three approaches compared.
-APPROACHES = ["Ridge", "CatBoost", "Baseline"]
+# Column names for the approaches compared.
+APPROACHES = ["Ridge", "CatBoost", "XGBoost", "RandomForest", "Baseline"]
 
 
 # --- Data preparation -------------------------------------------------------
@@ -158,26 +186,62 @@ def new_catboost(**params) -> CatBoostRegressor:
     )
 
 
-def tune_catboost(
+def new_xgboost(**params) -> XGBRegressor:
+    """Build an XGBoost regressor with the fixed settings plus `params`.
+
+    Uses the numeric features only (same inputs as Ridge). Trees need no
+    scaling, and XGBoost routes missing values down a learned default branch.
+    """
+    return XGBRegressor(
+        objective="reg:squarederror",
+        tree_method="hist",
+        random_state=RANDOM_SEED,
+        # Single thread keeps results reproducible run to run.
+        n_jobs=1,
+        **params,
+    )
+
+
+def new_random_forest(**params) -> RandomForestRegressor:
+    """Build a Random Forest regressor with the fixed settings plus `params`.
+
+    Uses the numeric features only (same inputs as Ridge and XGBoost). Each
+    tree trains on a bootstrap sample of rows and the predictions are
+    averaged, which smooths out the noise any single tree fits.
+    """
+    return RandomForestRegressor(
+        n_estimators=RANDOM_FOREST_TREES,
+        random_state=RANDOM_SEED,
+        # Trees are built in parallel; random_state alone keeps results
+        # reproducible regardless of thread count.
+        n_jobs=-1,
+        **params,
+    )
+
+
+def tune_by_validation(
+    new_model,
+    grid: dict,
     train: pd.DataFrame,
     validation: pd.DataFrame,
     features: list[str],
-) -> tuple[CatBoostRegressor, dict, float]:
-    """Pick CatBoost settings by validation RMSE, then refit on train + validation.
+) -> tuple[object, dict, float]:
+    """Pick settings from `grid` by validation RMSE, then refit on train + validation.
 
     Same procedure as GridSearchCV + PredefinedSplit for Ridge, written out by
     hand because CatBoostRegressor can't be cloned by recent scikit-learn.
+    `new_model(**params)` builds an unfitted model.
     """
     best_params, best_rmse = None, np.inf
-    for params in ParameterGrid(CATBOOST_GRID):
-        model = new_catboost(**params).fit(train[features], train[NEXT_TARGET])
+    for params in ParameterGrid(grid):
+        model = new_model(**params).fit(train[features], train[NEXT_TARGET])
         rmse = np.sqrt(mean_squared_error(
             validation[NEXT_TARGET], model.predict(validation[features])
         ))
         if rmse < best_rmse:
             best_params, best_rmse = params, rmse
     full_train = pd.concat([train, validation], ignore_index=True)
-    final = new_catboost(**best_params).fit(
+    final = new_model(**best_params).fit(
         full_train[features], full_train[NEXT_TARGET]
     )
     return final, best_params, best_rmse
@@ -259,7 +323,7 @@ def split_fold(
 
 
 def run_fold(seasons: dict[int, pd.DataFrame], test_year: int) -> dict:
-    """Tune both models on test_year - 1, refit on everything before test_year, predict test_year."""
+    """Tune the models on test_year - 1, refit on everything before test_year, predict test_year."""
     train, validation, test = split_fold(seasons, test_year)
     features = feature_columns(train)
     last_train = test_year - 2
@@ -290,15 +354,33 @@ def run_fold(seasons: dict[int, pd.DataFrame], test_year: int) -> dict:
     # CatBoost: same numeric features plus Player and Team as categoricals,
     # tuned on the same validation season and refit the same way.
     catboost_features = [*features, *CATEGORICAL_FEATURES]
-    catboost, catboost_params, catboost_val_rmse = tune_catboost(
-        train, validation, catboost_features
+    catboost, catboost_params, catboost_val_rmse = tune_by_validation(
+        new_catboost, CATBOOST_GRID, train, validation, catboost_features
     )
     print(
         f"Best CatBoost params: {catboost_params} "
         f"(validation RMSE {catboost_val_rmse:.3f})"
     )
 
-    # The only time either model sees the test season: one prediction pass.
+    # XGBoost: same numeric features as Ridge, tuned and refit the same way.
+    xgboost, xgboost_params, xgboost_val_rmse = tune_by_validation(
+        new_xgboost, XGBOOST_GRID, train, validation, features
+    )
+    print(
+        f"Best XGBoost params: {xgboost_params} "
+        f"(validation RMSE {xgboost_val_rmse:.3f})"
+    )
+
+    # Random Forest: same numeric features as Ridge, tuned and refit the same way.
+    random_forest, random_forest_params, random_forest_val_rmse = tune_by_validation(
+        new_random_forest, RANDOM_FOREST_GRID, train, validation, features
+    )
+    print(
+        f"Best Random Forest params: {random_forest_params} "
+        f"(validation RMSE {random_forest_val_rmse:.3f})"
+    )
+
+    # The only time any model sees the test season: one prediction pass.
     # Baseline is the naive "this season = last season" guess.
     results = pd.DataFrame(
         {
@@ -308,6 +390,8 @@ def run_fold(seasons: dict[int, pd.DataFrame], test_year: int) -> dict:
             "Actual": test[NEXT_TARGET],
             "Ridge": ridge.predict(test[features]),
             "CatBoost": catboost.predict(test[catboost_features]),
+            "XGBoost": xgboost.predict(test[features]).astype(float),
+            "RandomForest": random_forest.predict(test[features]),
             "Baseline": test[TARGET],
         }
     )
@@ -316,6 +400,12 @@ def run_fold(seasons: dict[int, pd.DataFrame], test_year: int) -> dict:
         "coefficients": pd.Series(ridge.best_estimator_[-1].coef_, index=features),
         "importances": pd.Series(
             catboost.get_feature_importance(), index=catboost_features
+        ),
+        "xgb_importances": pd.Series(
+            xgboost.feature_importances_, index=features
+        ),
+        "rf_importances": pd.Series(
+            random_forest.feature_importances_, index=features
         ),
     }
 
@@ -327,8 +417,13 @@ def player_table(results: pd.DataFrame) -> pd.DataFrame:
     for name in APPROACHES:
         table[f"{name}Err"] = table[name] - table["Actual"]
     errors = table[[f"{name}Err" for name in APPROACHES]].abs()
-    # Closest: whichever approach missed by the least for that QB.
-    table["Closest"] = errors.idxmin(axis=1).str.removesuffix("Err")
+    # Closest: whichever approach missed by the least for that QB. Placed right
+    # after Baseline (the last prediction column), before the error columns.
+    table.insert(
+        table.columns.get_loc("Baseline") + 1,
+        "Closest",
+        errors.idxmin(axis=1).str.removesuffix("Err"),
+    )
     return table.loc[errors.max(axis=1).sort_values(ascending=False).index]
 
 
@@ -344,7 +439,7 @@ def summarize(results: pd.DataFrame) -> pd.DataFrame:
 
 
 def run_experiment() -> None:
-    """Walk-forward evaluation of Ridge, CatBoost and the baseline over TEST_TARGET_YEARS."""
+    """Walk-forward evaluation of Ridge, CatBoost, XGBoost, Random Forest and the baseline over TEST_TARGET_YEARS."""
     seasons = load_seasons()
     folds = {year: run_fold(seasons, year) for year in TEST_TARGET_YEARS}
     all_results = pd.concat(
@@ -352,6 +447,7 @@ def run_experiment() -> None:
     )
 
     # --- Per-season results ---------------------------------------------
+    top_misses = []
     for year, fold in folds.items():
         results = fold["results"]
         print(
@@ -360,7 +456,23 @@ def run_experiment() -> None:
         )
         print(summarize(results).to_string())
         print(f"\n{year} largest misses (points per game; G = games in {year})")
-        print(player_table(results).head(TOP_MISSES).round(2).to_string(index=False))
+        misses = player_table(results).head(TOP_MISSES)
+        print(misses.round(2).to_string(index=False))
+        top_misses.append(
+            pd.DataFrame(
+                {
+                    "Year": year,
+                    "Player": misses["Player"],
+                    "G": misses["G"],
+                    "Actual": misses["Actual"],
+                    **{
+                        f"{name}AbsErr": misses[f"{name}Err"].abs()
+                        for name in APPROACHES
+                    },
+                    "Closest": misses["Closest"],
+                }
+            )
+        )
 
     # --- Across all test seasons ------------------------------------------
     years = f"{TEST_TARGET_YEARS[0]}-{TEST_TARGET_YEARS[-1]}"
@@ -374,10 +486,26 @@ def run_experiment() -> None:
         }
     )
     rmse_by_year["Mean"] = rmse_by_year.mean(axis=1)
-    rmse_by_year["Std"] = rmse_by_year[TEST_TARGET_YEARS].std(axis=1)
     print(f"\n=== Summary {years} ===")
-    print("\nRMSE by test season (Std = spread across seasons)")
+    print("\nRMSE by test season")
     print(rmse_by_year.round(3).to_string())
+    RMSE_BY_SEASON_PATH.parent.mkdir(parents=True, exist_ok=True)
+    rmse_by_year.round(3).to_csv(RMSE_BY_SEASON_PATH, index_label="Model")
+    print(f"Saved to {RMSE_BY_SEASON_PATH}")
+
+    # The same per-season numbers regrouped: one table per approach, a row per
+    # test season plus a pooled row, so each model's results read on their own.
+    season_tables = {
+        **{year: summarize(fold["results"]) for year, fold in folds.items()},
+        "Pooled": summarize(all_results),
+    }
+    print("\nResults by approach (one table per model; rows = test seasons)")
+    for name in APPROACHES:
+        table = pd.DataFrame(
+            {season: summary.loc[name] for season, summary in season_tables.items()}
+        ).T
+        print(f"\n{name}")
+        print(table.to_string())
 
     # Every test QB from all seasons pooled into one set.
     print(
@@ -412,6 +540,28 @@ def run_experiment() -> None:
     ).mean(axis=1).sort_values(ascending=False)
     print("\nCatBoost feature importance, mean across folds (top 15, sums to 100)")
     print(importances.head(15).round(2).to_string())
+
+    # XGBoost importance: share of total gain per feature (sums to 1).
+    xgb_importances = pd.concat(
+        [fold["xgb_importances"] for fold in folds.values()], axis=1
+    ).mean(axis=1).sort_values(ascending=False)
+    print("\nXGBoost feature importance (gain share), mean across folds (top 15)")
+    print(xgb_importances.head(15).round(3).to_string())
+
+    # Random Forest importance: share of total error reduction per feature,
+    # averaged over its trees (sums to 1).
+    rf_importances = pd.concat(
+        [fold["rf_importances"] for fold in folds.values()], axis=1
+    ).mean(axis=1).sort_values(ascending=False)
+    print("\nRandom Forest feature importance, mean across folds (top 15, sums to 1)")
+    print(rf_importances.head(15).round(3).to_string())
+
+    # Each season's largest misses (the tables printed above), saved for plotting.
+    TOP_MISSES_PATH.parent.mkdir(parents=True, exist_ok=True)
+    pd.concat(top_misses, ignore_index=True).round(2).to_csv(
+        TOP_MISSES_PATH, index=False
+    )
+    print(f"\nSaved each season's top {TOP_MISSES} misses to {TOP_MISSES_PATH}")
 
 
 if __name__ == "__main__":

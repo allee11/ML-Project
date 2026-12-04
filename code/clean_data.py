@@ -3,7 +3,7 @@ from pathlib import Path
 import pandas as pd
 
 
-RUSHING_POSITIONS = {"QB", "WR", "RB", "TE", "FB", "WR/CB"}
+POSITION = "QB"
 JOIN_KEY = "Player-additional"
 RUSHING_DUPLICATE_COLUMNS = {"Player", "Age", "Team", "Pos", "G"}
 
@@ -20,7 +20,10 @@ def _rename_duplicate_passing_columns(columns: list[str]) -> dict[str, str]:
 
 def clean_passing_data(passing_data: pd.DataFrame) -> pd.DataFrame:
     """Clean passing data using the EDA preparation order."""
-    passing_data = passing_data.loc[passing_data["Pos"].eq("QB")].copy()
+    # Every remaining row is a QB, so the position column carries no information.
+    passing_data = passing_data.loc[passing_data["Pos"].eq(POSITION)].drop(
+        columns="Pos"
+    )
 
     player_counts = passing_data[JOIN_KEY].value_counts()
     passing_data["_entry_number"] = passing_data.groupby(
@@ -59,15 +62,44 @@ def clean_rushing_data(rushing_data: pd.DataFrame) -> pd.DataFrame:
     rushing_data = rushing_data.drop(columns=["Rk", "Awards"])
     rushing_data = rushing_data.loc[rushing_data["Att"].gt(0)]
     rushing_data = rushing_data.fillna(0)
-    rushing_data = rushing_data.loc[rushing_data["Pos"].isin(RUSHING_POSITIONS)]
+    rushing_data = rushing_data.loc[rushing_data["Pos"].eq(POSITION)].drop(
+        columns="Pos"
+    )
     return rushing_data.reset_index(drop=True)
+
+
+def add_years_experience(
+    quarterbacks: pd.DataFrame,
+    rookie_seasons: pd.Series,
+    season: int,
+) -> pd.DataFrame:
+    """Insert YOE (season - rookie season; a rookie is 0) after Age.
+
+    `rookie_seasons` maps Pro-Football-Reference player ID to rookie season,
+    from nflverse's players file. This matches nflverse's roster `years_exp`.
+    """
+    rookie_season = quarterbacks[JOIN_KEY].map(rookie_seasons)
+    missing = quarterbacks.loc[rookie_season.isna(), "Player"].tolist()
+    if missing:
+        raise ValueError(
+            f"No nflverse rookie season for {season} QBs: {missing}"
+        )
+    quarterbacks = quarterbacks.copy()
+    quarterbacks.insert(
+        quarterbacks.columns.get_loc("Age") + 1,
+        "YOE",
+        (season - rookie_season).astype(int),
+    )
+    return quarterbacks
 
 
 def join_clean_data(
     passing_data: pd.DataFrame,
     rushing_data: pd.DataFrame,
+    rookie_seasons: pd.Series,
+    season: int,
 ) -> pd.DataFrame:
-    """Join cleaned passing and rushing data by player ID."""
+    """Join cleaned passing and rushing data by player ID and add YOE."""
     rushing_data = rushing_data.drop(
         columns=RUSHING_DUPLICATE_COLUMNS & set(rushing_data.columns)
     )
@@ -99,15 +131,20 @@ def join_clean_data(
         )
         / result["G"]
     ).round(2)
+    result = add_years_experience(result, rookie_seasons, season)
     return result.drop(columns=JOIN_KEY).reset_index(drop=True)
 
 
 def create_clean_quarterback_data(
     passing_path: Path,
     rushing_path: Path,
+    rookie_seasons: pd.Series,
+    season: int,
 ) -> pd.DataFrame:
     """Return cleaned passing quarterbacks joined with rushing statistics."""
     return join_clean_data(
         clean_passing_data(pd.read_csv(passing_path)),
         clean_rushing_data(pd.read_csv(rushing_path)),
+        rookie_seasons,
+        season,
     )

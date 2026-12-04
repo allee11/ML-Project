@@ -1,2 +1,5 @@
 __pycache__/
 *.py[cod]
+.venv/
+catboost_info/
+.DS_Store
