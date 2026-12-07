@@ -8,7 +8,7 @@ Predicts a quarterback's **fantasy points per game** for the next season using o
 - **Random Forest** (scikit-learn), an average of 500 independently grown trees
 - **Baseline**: assumes this season's points per game equal last season's
 
-Models are scored with walk-forward evaluation over the 2021–2025 seasons, so every test season is predicted by models that only saw earlier seasons.
+Models are scored with walk-forward evaluation over the 2021–2025 seasons, so every test season is predicted by models that only saw earlier seasons. Random Forest had the lowest mean RMSE (3.28 vs. 3.73 for the baseline), so it is used to forecast the **2026 season** from 2025 stats.
 
 ---
 
@@ -86,6 +86,7 @@ ML-Project/
 │   ├── clean_data.py            # Cleaning and joining functions (library code)
 │   ├── clean.py                 # Step 1: builds the cleaned CSVs for every year
 │   ├── model.py                 # Step 2: trains and evaluates all models and the baseline
+│   ├── predict.py               # Step 3: forecasts next season's points per game with Random Forest
 │   └── 2025_cleaned_EDA.ipynb   # Exploratory analysis
 ├── data/
 │   ├── passing/                 # Raw passing stats, YYYY_passing.csv
@@ -100,7 +101,8 @@ ML-Project/
 ├── results/
 │   ├── rmse_by_season.csv       # RMSE per model per test season, plus the mean (generated)
 │   ├── top_misses_abs_error.csv # Each season's 8 largest misses, absolute error per model (generated)
-│   └── rmse_viz.ipynb           # Charts built from the two CSVs above
+│   ├── predictions_2026.csv     # 2026 forecast for each QB (generated)
+│   └── rmse_viz.ipynb           # Charts built from the CSVs above
 └── catboost_info/               # CatBoost training logs (generated automatically, safe to delete)
 ```
 
@@ -108,7 +110,7 @@ ML-Project/
 
 ## How to run
 
-Run both scripts from the **project root** (`ML-Project/`). Each script adds the project root to Python's import path itself, so no extra setup is needed.
+Run the scripts from the **project root** (`ML-Project/`). Each script adds the project root to Python's import path itself, so no extra setup is needed.
 
 ### Step 1: Clean the data
 
@@ -175,16 +177,34 @@ Saved to `results/` for plotting:
 - **`rmse_by_season.csv`:** one row per model, one column per test season, then `Mean` (the average of the five seasons)
 - **`top_misses_abs_error.csv`:** each season's 8 largest misses, one row per QB, with `Year`, `Player`, `G` (games that season), `Actual`, each approach's absolute error (`RidgeAbsErr`, `CatBoostAbsErr`, ...), and `Closest` (the approach with the smallest error)
 
-### Step 3 (optional): Charts
+### Step 3: Forecast the next season
 
-Open `results/rmse_viz.ipynb` and run all cells. It reads the two CSVs above and draws:
+```bash
+python3 code/predict.py
+```
+
+This takes a few seconds and forecasts **2026** fantasy points per game with Random Forest, the model with the lowest mean RMSE in Step 2. It:
+
+1. Reruns the latest walk-forward fold's tuning (validated on 2024) to pick the Random Forest hyperparameters, using the same grid as `model.py`.
+2. Refits those settings on every known season pair, 2017–2025 target seasons (250 pairs), so the 2025 season is included in training.
+3. Predicts 2026 for every QB who started at least 5 games in 2025, from his 2025 stats. 2026 starts aren't known yet, so only the 2025 starts filter applies.
+
+The forecast season follows from the last evaluated season in `model.py` (`TEST_TARGET_YEARS`), so after adding a new season it moves forward a year on its own.
+
+The results are printed and saved to **`results/predictions_2026.csv`**, sorted from highest to lowest forecast, with one row per QB: `Player`, `Team`, `Age`, `GS2025` (2025 games started), `PtsPerGame2025` (2025 points per game), `Predicted2026` and `Change` (forecast minus 2025).
+
+### Step 4 (optional): Charts
+
+Open `results/rmse_viz.ipynb` and run all cells. It reads the CSVs above and draws:
 
 - a line chart of each model's RMSE across the test seasons
 - a bar chart of each model's RMSE for each season
 - a bar chart of each model's RMSE on each season's top-8 misses
 - a bar chart of each model's mean RMSE over 2021–2025
 
-The notebook reads its CSVs by file name, so it must run from inside the `results/` folder (Jupyter and VS Code do this by default). Rerun `code/model.py` first if you want the charts to reflect new results.
+Its last cell shows the 2026 forecast table from `predictions_2026.csv`.
+
+The notebook reads its CSVs by file name, so it must run from inside the `results/` folder (Jupyter and VS Code do this by default). Rerun `code/model.py` (and `code/predict.py` for the forecast) first if you want the notebook to reflect new results.
 
 ---
 
@@ -199,7 +219,7 @@ The notebook reads its CSVs by file name, so it must run from inside the `result
 | `KeyError` on a column such as `QBrec` or `Player-additional` | A newly downloaded CSV probably has an extra header row or different columns. Compare its first line with an existing file in the same folder. |
 | `ValueError: No nflverse rookie season for YYYY QBs: [...]` | The cached `data/nflverse/rookie_seasons.csv` is missing those players, usually new rookies. Delete the file and rerun `code/clean.py` to download a fresh copy. |
 | Download error from `github.com/nflverse` | The first run of `code/clean.py` needs internet access to download the nflverse players file. Later runs use the cached copy. |
-| `FileNotFoundError` for `rmse_by_season.csv` in the notebook | Run `code/model.py` first, and make sure the notebook runs from inside `results/`. |
+| `FileNotFoundError` for `rmse_by_season.csv` or `predictions_2026.csv` in the notebook | Run `code/model.py` (or `code/predict.py` for the forecast) first, and make sure the notebook runs from inside `results/`. |
 | `incompatible architecture (have 'arm64', need 'x86_64')` on a Mac | Your terminal is running as Intel (Rosetta) while the packages were installed for Apple Silicon. Run the scripts with `arch -arm64 python3 code/model.py`, or use a terminal that isn't running under Rosetta. |
 | CatBoost or XGBoost installation fails | Upgrade pip first (`pip install --upgrade pip`). Both ship prebuilt wheels for current Python versions on macOS, Linux and Windows. |
 
@@ -207,6 +227,6 @@ The notebook reads its CSVs by file name, so it must run from inside the `result
 
 ## Credits
 
-The code in this project (data cleaning, modeling and evaluation scripts) and this README were written with [Claude Code](https://claude.com/claude-code), Anthropic's AI coding assistant.
+The code in this project (data cleaning, modeling, evaluation and forecasting scripts) and this README were written with [Claude Code](https://claude.com/claude-code), Anthropic's AI coding assistant.
 
 Raw NFL statistics come from [Pro-Football-Reference](https://www.pro-football-reference.com/). Years of experience comes from [nflverse](https://github.com/nflverse).
